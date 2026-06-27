@@ -28,10 +28,10 @@ We therefore recommend that the preset be the default export of a
 
 Here's an example in JavaScript:
 
-```ts title="graphile.config.js"
-const { WorkerPreset } = require("graphile-worker");
+```js title="graphile.config.js"
+import { WorkerPreset } from "graphile-worker";
 
-module.exports = {
+export default {
   extends: [WorkerPreset],
   worker: {
     connectionString: process.env.DATABASE_URL,
@@ -41,7 +41,7 @@ module.exports = {
     schema: "graphile_worker",
     crontabFile: "crontab",
     concurrentJobs: 1,
-    fileExtensions: [".js", ".cjs", ".mjs"],
+    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".mts"],
   },
 };
 ```
@@ -61,7 +61,7 @@ const preset: GraphileConfig.Preset = {
     schema: "graphile_worker",
     crontabFile: "crontab",
     concurrentJobs: 1,
-    fileExtensions: [".js", ".cjs", ".mjs"],
+    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".mts"],
   },
 };
 

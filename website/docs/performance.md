@@ -18,7 +18,7 @@ The above stats were achieved with this configuration:
 const preset = {
   worker: {
     connectionString: "postgres:///graphile_worker_perftest",
-    fileExtensions: [".js", ".cjs", ".mjs"],
+    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".mts"],
 
     concurrentJobs: 24,
     maxPoolSize: 25,
@@ -157,7 +157,7 @@ apps, and what not).
 const preset = {
   worker: {
     connectionString: "postgres:///graphile_worker_perftest",
-    fileExtensions: [".js", ".cjs", ".mjs"],
+    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".mts"],
 
     concurrentJobs: 24,
     maxPoolSize: 25,
@@ -199,7 +199,7 @@ Latencies - min: 3.24ms, max: 18.18ms, avg: 4.28ms
 const preset = {
   worker: {
     connectionString: "postgres:///graphile_worker_perftest",
-    fileExtensions: [".js", ".cjs", ".mjs"],
+    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".mts"],
 
     concurrentJobs: 24,
     maxPoolSize: 25,

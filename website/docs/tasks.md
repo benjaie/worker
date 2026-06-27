@@ -54,16 +54,16 @@ extra side effects) &mdash; for example sending emails.
 ## Example JS task executors
 
 ```js title="tasks/task_1.js"
-module.exports = async (payload) => {
+export default async function task1(payload) {
   await doMyLogicWith(payload);
-};
+}
 ```
 
 ```js title="tasks/task_2.js"
-module.exports = async (payload, helpers) => {
+export default async function task2(payload, helpers) {
   // async is optional, but best practice
   helpers.logger.debug(`Received ${JSON.stringify(payload)}`);
-};
+}
 ```
 
 ## The task directory
@@ -89,11 +89,12 @@ the plugins you have loaded.
 
 ## Loading JavaScript files
 
-With the default preset, Graphile Worker will load `.js`, `.cjs` and `.mjs`
-files as task executors using the `import()` function. If the file is a CommonJS
-module, then Worker will expect `module.exports` to be the task executor
-function; if the file is an ECMAScript module (ESM) then Worker will expect the
-default export to be the task executor function.
+With the default preset, Graphile Worker will load `.js`, `.cjs`, `.mjs`, `.ts`,
+and `.mts` files as task executors using the `import()` function. Graphile
+Worker is now an ESM package, so `.js` task files in a project with
+`"type": "module"` should use ESM syntax and export the task executor as the
+default export. If you need a CommonJS task, name it with the `.cjs` extension
+and export the executor with `module.exports`.
 
 You can add support for other ways of loading task executors via plugins; look
 at the source code of
@@ -102,47 +103,25 @@ for inspiration.
 
 ### Loading TypeScript files
 
-:::info
+Graphile Worker includes `.ts` and `.mts` in its default task file extensions.
+On the supported Node.js versions, these files are loaded by Node's native type
+stripping, so no custom loader is required for erasable TypeScript syntax.
 
-You might not need to use ts-node anymore since Node.js has native type
-stripping support. These docs need to be updated.
+```ts title="tasks/send_email.ts"
+import type { JobHelpers } from "graphile-worker";
 
-:::
-
-:::tip
-
-For performance and memory usage reasons, we recommend that you compile
-TypeScript files to JS and then have Graphile Worker load the JS files.
-
-:::
-
-To load TypeScript files directly as task executors (without precompilation),
-one way is to do the following:
-
-1. Install `ts-node`.
-2. Add `".ts"` to the `worker.fileExtensions` list in your preset.
-3. Run Graphile Worker with the environment variable
-   `NODE_OPTIONS="--loader ts-node/esm"` set.
-
-```ts title="Example graphile.config.ts"
-import { WorkerPreset } from "graphile-worker";
-
-const preset: GraphileConfig.Preset = {
-  extends: [WorkerPreset],
-  worker: {
-    connectionString: process.env.DATABASE_URL,
-    concurrentJobs: 5,
-    fileExtensions: [".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"],
-  },
-};
-
-export default preset;
+export default async function sendEmail(
+  payload: { to: string },
+  helpers: JobHelpers,
+) {
+  helpers.logger.info(`Sending email to ${payload.to}`);
+}
 ```
 
-```bash title="Running graphile-worker with '--loader ts-node/esm'"
-NODE_OPTIONS="--loader ts-node/esm" graphile-worker -c ...
-# OR: node --loader ts-node/esm node_modules/.bin/graphile-worker -c ...
-```
+Native type stripping only supports TypeScript syntax that can be erased without
+code generation. If your tasks use TypeScript features that require transforms,
+compile them to JavaScript before running Worker or configure your own loader
+and `worker.fileExtensions` list.
 
 ## Loading executable files
 
