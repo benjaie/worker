@@ -1,4 +1,5 @@
-const { Queue } = require("bullmq");
+/* eslint-disable import-x/no-unresolved */
+import { Queue } from "bullmq";
 
 const defaultQueueName = "database-events";
 const queueName = process.env.QUEUE_NAME || defaultQueueName;

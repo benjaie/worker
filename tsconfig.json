@@ -6,10 +6,8 @@
   "compilerOptions": {
     "declarationDir": "./dist",
     "outDir": "./dist",
-
-    "verbatimModuleSyntax": false,
+    "verbatimModuleSyntax": true,
     "isolatedModules": true,
-
     "declaration": true,
     "sourceMap": true,
     "noFallthroughCasesInSwitch": true,

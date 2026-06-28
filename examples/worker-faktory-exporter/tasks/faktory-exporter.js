@@ -1,6 +1,7 @@
-const faktory = require("faktory-worker");
+/* eslint-disable import-x/no-unresolved */
+import faktory from "faktory-worker";
 
-module.exports = async (payload, helpers) => {
+export default async function faktoryExporter(payload, helpers) {
   const { param } = payload;
   const { logger } = helpers;
 
@@ -17,4 +18,4 @@ module.exports = async (payload, helpers) => {
   logger.info(`Received jid from Faktory: ${jid}. Thanks Faktory!`);
 
   await faktoryClient.close();
-};
+}

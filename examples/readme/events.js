@@ -1,6 +1,5 @@
-const { run, addJobAdhoc } = require(
-  /* "graphile-worker" */ "../../dist/index.js",
-);
+/* eslint-disable import-x/no-unresolved */
+import { addJobAdhoc, run } from /* "graphile-worker" */ "../../dist/index.js";
 
 async function main() {
   // Run a worker to execute jobs:
