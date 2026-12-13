@@ -8,9 +8,10 @@ becomes free. The local queue changes that: the pool fetches (and locks) a batch
 of jobs up front and hands them out to its workers as they become available, so
 a worker can start its next job without a roundtrip to the database.
 
-The local queue is **disabled by default**. It's worth enabling when you have
-high throughput and fairly quick tasks; see [Performance](/docs/performance) for
-benchmarks and a recommended starting configuration.
+The local queue is **opt-in** because jobs can wait in one pool while another
+has idle workers. It's worth enabling when you have high throughput and fairly
+quick tasks. See [Performance](/docs/performance) for benchmarks and a
+recommended starting configuration.
 
 ## Enabling the local queue
 
