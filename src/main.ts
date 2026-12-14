@@ -1214,7 +1214,14 @@ export function _runTaskList(
     withPgClient,
     tasks,
     workerPool,
-    continuous,
+    continuous
+      ? undefined
+      : (error) => {
+          _finErrors.push(coerceError(error));
+          if (!workerPool._shuttingDown) {
+            workerPool.gracefulShutdown(String(error));
+          }
+        },
   );
 
   // Ensure that during a forced shutdown we get cleaned up too

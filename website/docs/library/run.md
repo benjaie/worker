@@ -29,6 +29,10 @@ function runOnce(options: RunnerOptions): Promise<void>;
 Equivalent to running the CLI with the `--once` flag. The function will run
 until there are no runnable jobs left, and then resolve.
 
+If fetching jobs fails, `runOnce` stops fetching, waits for active tasks to
+finish and records their results. It releases any remaining job and named queue
+locks held by this pool before rejecting with the fetch error.
+
 ## `runMigrations()`
 
 ```ts

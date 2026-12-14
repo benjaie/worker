@@ -1,5 +1,5 @@
 import { jest } from "@jest/globals";
-import type { Pool } from "pg";
+import pg, { type Pool } from "pg";
 
 import defer from "../src/deferred.ts";
 import { makeWithPgClientFromPool } from "../src/helpers.ts";
@@ -7,14 +7,16 @@ import type { WorkerPool } from "../src/interfaces.ts";
 import { makeJobTracker } from "../src/jobTracker.ts";
 import { makeEnhancedWithPgClient, processSharedOptions } from "../src/lib.ts";
 import { _runTaskList } from "../src/main.ts";
-import { run } from "../src/runner.ts";
+import { run, runOnce } from "../src/runner.ts";
 import { batchFailJobs } from "../src/sql/failJobs.ts";
 import {
+  databaseDetails,
   ESCAPED_GRAPHILE_WORKER_SCHEMA as schema,
   getJobQueues,
   getJobs,
   reset,
   setupFakeTimers,
+  sleep,
   sleepUntil,
   withPgPool,
 } from "./helpers.ts";
@@ -133,15 +135,19 @@ describe("lost getJobs replies", () => {
       ).toBe(true);
     }));
 
-  test("returning known prefetched jobs can distinguish cancellation on the final attempt", () =>
+  test("returning prefetched jobs handles cancellation and unsafe_dedupe on the final attempt", () =>
     withPgPool(async (pgPool) => {
       const { pool } = await setup(pgPool);
       await pgPool.query(`
         update ${schema}._private_jobs set max_attempts = 1;
         update ${schema}._private_jobs set key = 'cancel' where priority = 1;
+        update ${schema}._private_jobs set key = 'dedupe' where priority = 2;
       `);
       const jobs = await pool.getJobs(null, 2);
-      await pgPool.query(`select ${schema}.remove_job('cancel')`);
+      await pgPool.query(`
+        select ${schema}.remove_job('cancel');
+        select ${schema}.add_job('job1', job_key := 'dedupe', job_key_mode := 'unsafe_dedupe');
+      `);
       await pool.returnJobs(jobs);
       expect(
         (await getJobs(pgPool)).slice(0, 2).map((j) => j.attempts),
@@ -213,6 +219,35 @@ describe("lost getJobs replies", () => {
       ).toBe(true);
     }));
 
+  test("a delayed or retried return cannot hide or release a later claim at the same time", () =>
+    withPgPool(async (pgPool) => {
+      const { pool, replies, loseFetch } = await setup(pgPool, {
+        useNodeTime: true,
+      });
+      const first = await pool.getJobs(null, 1);
+      const committed = defer();
+      const reply = defer();
+      replies.push(() => {
+        committed.resolve();
+        return reply;
+      });
+      const returning = pool.returnJobs(first);
+      await committed;
+      await loseFetch();
+      await pool.flush();
+      reply.resolve();
+      await returning;
+      const [next] = await pool.getJobs(null, 1);
+      expect(next.id).toBe(first[0].id);
+      expect(next.rawLockedAt).toBe(first[0].rawLockedAt);
+      await pool.returnJobs(first);
+      expect((await getJobs(pgPool))[0].locked_by).toBe("pool");
+      expect(
+        (await getJobQueues(pgPool)).find((q) => q.queue_name === "q1")
+          ?.locked_by,
+      ).toBe("pool");
+    }));
+
   test("database-timed claims survive a slow Node clock", () =>
     withPgPool(async (pgPool) => {
       jest.setSystemTime(Date.now() - 60_000);
@@ -271,9 +306,12 @@ describe("lost getJobs replies", () => {
       });
       jest.advanceTimersByTime(5_000);
       replies.push(async () => {
-        jest.advanceTimersByTime(55_000);
+        // Both claims have exactly the same timestamp, even at microsecond precision.
         await pool.flush();
-        expect(await pool.getJobs(null, 2)).toHaveLength(2);
+        const reclaimed = await pool.getJobs(null, 2);
+        expect(reclaimed).toHaveLength(2);
+        expect(reclaimed[0].locked_at).toBeInstanceOf(Date);
+        expect(reclaimed[0].rawLockedAt).toMatch(/\.\d{6}[+-]\d{2}:\d{2}$/);
       });
       expect(await pool.getJobs(null, 1)).toMatchObject([{ priority: 3 }]);
       expect((await getJobs(pgPool))[1]).toMatchObject({
@@ -332,30 +370,113 @@ describe("lost getJobs replies", () => {
     }));
 
   test.each([false, true])(
-    "runOnce drains a lost claim (local queue %s)",
+    "runOnce rejects and releases a lost claim (local queue %s)",
     (local) =>
       withPgPool(async (pgPool) => {
         const { ctx, withPgClient, replies } = await setup(pgPool, {
-          useNodeTime: true,
           localQueue: local ? { size: 2 } : undefined,
         });
-        await pgPool.query(
-          `delete from ${schema}._private_jobs where priority <> 1`,
-        );
         const job1 = jest.fn(() => {});
-        let lost = false;
         replies.push(() => {
-          lost = true;
           throw Object.assign(new Error("lost reply"), { code: "ECONNRESET" });
         });
         const pool = _runTaskList(ctx, { job1 }, withPgClient, {
           continuous: false,
         });
-        await sleepUntil(() => lost);
-        jest.advanceTimersByTime(6_000);
-        await pool.promise;
-        expect(job1).toHaveBeenCalledTimes(1);
-        expect(await getJobs(pgPool)).toHaveLength(0);
+        await expect(pool.promise).rejects.toThrow("lost reply");
+        expect(job1).not.toHaveBeenCalled();
+        expect(
+          (await getJobs(pgPool)).every((j) => !j.locked_by && !j.attempts),
+        ).toBe(true);
+        expect((await getJobQueues(pgPool)).every((q) => !q.locked_by)).toBe(
+          true,
+        );
+      }),
+  );
+
+  test.each([false, true])(
+    "runOnce records an active task's result before releasing lost claims (failure %s)",
+    (fail) =>
+      withPgPool(async (pgPool) => {
+        const { ctx, withPgClient, replies } = await setup(pgPool);
+        const working = defer();
+        const finish = defer();
+        replies.push(
+          () => {},
+          async () => {
+            await working;
+            loseReply();
+          },
+        );
+        const pool = _runTaskList(
+          ctx,
+          {
+            async job1() {
+              working.resolve();
+              await finish;
+              if (fail) {
+                throw new Error("task failed");
+              }
+            },
+          },
+          withPgClient,
+          { continuous: false, concurrency: 2 },
+        );
+        const rejected = expect(pool.promise).rejects.toThrow("lost reply");
+        await sleepUntil(() => pool._shuttingDown);
+        const locked = await getJobs(pgPool);
+        finish.resolve();
+        await rejected;
+        expect(locked.filter((j) => j.locked_by === pool.id)).toHaveLength(2);
+        const jobs = await getJobs(pgPool);
+        expect(jobs).toHaveLength(fail ? 5 : 4);
+        expect(jobs.every((j) => !j.locked_by)).toBe(true);
+        expect(jobs.filter((j) => j.attempts)).toMatchObject(
+          fail ? [{ attempts: 1, last_error: "task failed" }] : [],
+        );
+        expect((await getJobQueues(pgPool)).every((q) => !q.locked_by)).toBe(
+          true,
+        );
+      }),
+  );
+
+  test.each(["connect", "40001", "40P01"])(
+    "skip recovery after a known %s failure",
+    (failure) =>
+      withPgPool(async (pgPool) => {
+        const { ctx, withPgClient, tasks } = await setup(pgPool);
+        let calls = 0;
+        const client = makeEnhancedWithPgClient(async (cb) => {
+          calls++;
+          if (calls === 1 && failure === "connect") {
+            throw Object.assign(new Error("offline"), { code: "ECONNREFUSED" });
+          }
+          return withPgClient(cb);
+        });
+        if (failure !== "connect") {
+          await pgPool.query(`
+          create function ${schema}.abort_fetch() returns trigger language plpgsql as $$
+            begin raise exception 'rollback' using errcode = '${failure}'; end
+          $$;
+          create trigger abort_fetch before update on ${schema}._private_jobs
+          for each row execute procedure ${schema}.abort_fetch();
+        `);
+        }
+        const pool = makeJobTracker(ctx, client, tasks, {
+          id: "pool",
+          _active: true,
+        });
+        const fetch = pool.getJobs(null, 1);
+        await sleepUntil(() => !!pool.paused);
+        if (failure !== "connect") {
+          await pgPool.query(
+            `drop trigger abort_fetch on ${schema}._private_jobs`,
+          );
+        }
+        jest.advanceTimersByTime(6000);
+        expect(await fetch).toHaveLength(1);
+        await pool.flush();
+        expect(calls).toBe(2);
       }),
   );
 
@@ -544,3 +665,89 @@ test.each(["completeJob", "failJob"])(
       expect(fatal).toHaveBeenCalledWith(expect.objectContaining({ action }));
     }),
 );
+
+test.each([false, true])(
+  "runOnce waits for a timed-out statement to commit (local queue %s)",
+  (local) =>
+    withPgPool(async (admin) => {
+      await reset(admin, {});
+      await admin.query(`
+      select ${schema}.add_job('job1', queue_name := 'q', max_attempts := 1);
+      create function ${schema}.slow_claim() returns trigger language plpgsql as $$
+        begin perform pg_sleep(0.5); return new; end
+      $$;
+      create trigger slow_claim before update on ${schema}._private_jobs
+      for each row when (new.locked_at is not null) execute procedure ${schema}.slow_claim();
+    `);
+      const pgPool = new pg.Pool({
+        connectionString: databaseDetails!.TEST_CONNECTION_STRING,
+        query_timeout: 75,
+      });
+      const job1 = jest.fn(() => {});
+      try {
+        await expect(
+          runOnce({
+            pgPool,
+            taskList: { job1 },
+            preset: { worker: { localQueue: local ? { size: 2 } : undefined } },
+          }),
+        ).rejects.toThrow("Query read timeout");
+        expect(job1).not.toHaveBeenCalled();
+        // Wait for any still-running UPDATE before checking the final state.
+        await admin.query(`select id from ${schema}._private_jobs for update`);
+        expect(await getJobs(admin)).toMatchObject([
+          { locked_by: null, locked_at: null, attempts: 0 },
+        ]);
+        expect(await getJobQueues(admin)).toMatchObject([
+          { locked_by: null, locked_at: null },
+        ]);
+      } finally {
+        await pgPool.end();
+      }
+    }),
+);
+
+test("runner.stop waits for a pool already shutting down after a terminal write failure", () =>
+  withPgPool(async (pgPool) => {
+    await reset(pgPool, {});
+    await pgPool.query(`
+      select ${schema}.add_job('job1', '{"id":"first"}', priority := 1);
+      select ${schema}.add_job('job1', '{"id":"second"}', priority := 2);
+      create function ${schema}.fail_first() returns trigger language plpgsql as $$
+        begin raise exception 'failed completion'; end
+      $$;
+      create trigger fail_first before delete on ${schema}._private_jobs
+      for each row when (old.priority = 1) execute procedure ${schema}.fail_first();
+    `);
+    const second = defer();
+    const finish = defer();
+    const stopping = defer();
+    const runner = await run({
+      pgPool,
+      concurrency: 2,
+      noHandleSignals: true,
+      taskList: {
+        async job1({ id }) {
+          if (id === "first") {
+            return second;
+          }
+          second.resolve();
+          await finish;
+        },
+      },
+    });
+    runner.events.once("pool:gracefulShutdown", () => stopping.resolve());
+    await stopping;
+    let settled = false;
+    const stopped = runner.stop().finally(() => {
+      settled = true;
+    });
+    const rejected = expect(stopped).rejects.toThrow("failed completion");
+    await sleep(20);
+    const premature = settled;
+    finish.resolve();
+    await rejected;
+    await expect(runner.promise).rejects.toThrow("failed completion");
+    expect(premature).toBe(false);
+    expect(await getJobs(pgPool)).toMatchObject([{ priority: 1 }]);
+  }));

@@ -173,9 +173,12 @@ function buildRunner(input: {
       if (cron._active) {
         promises.push((async () => cron.release())());
       }
-      if (workerPool._active) {
-        promises.push((async () => workerPool.gracefulShutdown())());
-      }
+      // A failed write may already have stopped polling while tasks still run.
+      promises.push(
+        workerPool._shuttingDown
+          ? workerPool.promise
+          : (async () => workerPool.gracefulShutdown())(),
+      );
       return Promise.allSettled(promises).then(async (results) => {
         await release();
         for (const result of results) {

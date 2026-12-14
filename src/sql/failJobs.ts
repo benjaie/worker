@@ -67,7 +67,7 @@ where job_queues.id = j.job_queue_id and job_queues.locked_by = $1::text;`,
             specsWithQueues.map(({ job, message, replacementPayload }) => ({
               jobId: job.id,
               attempts: job.attempts,
-              lockedAt: job.locked_at,
+              lockedAt: job.rawLockedAt ?? job.locked_at,
               message,
               payload: replacementPayload,
             })),
@@ -98,7 +98,7 @@ and (attempts = (el->>'attempts')::int
             specsWithoutQueues.map(({ job, message, replacementPayload }) => ({
               jobId: job.id,
               attempts: job.attempts,
-              lockedAt: job.locked_at,
+              lockedAt: job.rawLockedAt ?? job.locked_at,
               message,
               payload: replacementPayload,
             })),

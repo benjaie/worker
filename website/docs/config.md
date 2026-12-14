@@ -267,8 +267,9 @@ Default value: `60_000`
 How long to wait, in milliseconds, after a failed fetch before releasing jobs
 the pool may have locked without receiving a reply. Allow plenty of time for
 other fetches to finish. The pool can resume work as soon as it reconnects.
-`runOnce` recovers lost jobs before retrying the fetch. Recovered attempts are
-refunded unless `attempts` is `32767`, the marker for a cancelled job.
+Recovered attempts are refunded unless `attempts` is `32767`, the marker for a
+cancelled job. `runOnce` skips this delay, finishes active jobs, releases
+remaining locks and rejects with the fetch error.
 
 ### worker.getQueueNameBatchDelay
 

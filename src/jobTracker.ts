@@ -9,7 +9,7 @@ import type {
   WorkerPool,
 } from "./interfaces.ts";
 import type { CompiledSharedOptions } from "./lib.ts";
-import { withRetries } from "./lib.ts";
+import { mayHaveCommitted, withRetries } from "./lib.ts";
 import { batchGetJobs } from "./sql/getJobs.ts";
 import { returnJobs } from "./sql/returnJobs.ts";
 
@@ -20,9 +20,12 @@ interface FetchWindow {
   next?: FetchWindow;
 }
 
-function conflictsWithRecovery(start: FetchWindow, lockedAt: Date) {
+function conflictsWithRecovery(start: FetchWindow, rawLockedAt: string) {
+  // Date drops the last three digits of the six-digit fractional second.
+  const lockedAt =
+    Date.parse(rawLockedAt) + Number(rawLockedAt.slice(23, 26)) / 1000;
   for (let w: FetchWindow | undefined = start; w?.cutoff; w = w.next) {
-    if (lockedAt <= w.cutoff) {
+    if (lockedAt <= w.cutoff.getTime()) {
       return true;
     }
   }
@@ -35,7 +38,7 @@ export function makeJobTracker(
   withPgClient: EnhancedWithPgClient,
   tasks: TaskList,
   pool: Pick<WorkerPool, "id" | "_active">,
-  continuous = true,
+  onRunOnceError?: (error: unknown) => void,
 ) {
   const { getJobsRecoveryDelay: delay, useNodeTime } =
     ctx.resolvedPreset.worker;
@@ -50,6 +53,7 @@ export function makeJobTracker(
 
   type Failure = { at: number; due: number };
   const pending: Failure[] = [];
+  let runOnceNeedsCleanup = false;
   let timer: NodeJS.Timeout | undefined;
   let recovering: Promise<void> | null = null;
   let currentWindow: FetchWindow = {};
@@ -79,13 +83,7 @@ export function makeJobTracker(
   }
 
   function scheduleRecovery() {
-    if (
-      !continuous ||
-      !pool._active ||
-      !pending.length ||
-      timer ||
-      recovering
-    ) {
+    if (!pool._active || !pending.length || timer || recovering) {
       return;
     }
     const wait = Math.max(1, Math.ceil(pending[0].due - performance.now()));
@@ -121,6 +119,10 @@ export function makeJobTracker(
   }
 
   async function flush() {
+    if (runOnceNeedsCleanup) {
+      await returnJobs(ctx, withPgClient, pool.id, "all");
+      runOnceNeedsCleanup = false;
+    }
     while (recovering || pending.length) {
       await (recovering ?? startRecovery(true));
     }
@@ -130,17 +132,20 @@ export function makeJobTracker(
     let retry: Deferred | null = null;
     const paused = () =>
       awaitingWrites ?? (retryingFetch !== retry ? retryingFetch : null);
+    // Stop other fetches while we wait for a timed-out query or a retry.
+    function pause() {
+      if (!retryingFetch) {
+        retryingFetch = retry = defer();
+      }
+    }
     const fetch = withRetries(async (): Promise<Job[]> => {
       while (pool._active) {
         if (paused()) {
           await paused();
           continue;
         }
-        if (!continuous && (recovering || pending.length)) {
-          // A run-once worker must see recovered jobs before its last fetch.
-          await flush();
-          continue;
-        }
+        const attempt = { submitted: false, pause };
+        let claimed = false;
         const window = currentWindow;
         try {
           const jobs = await batchGetJobs(
@@ -150,14 +155,15 @@ export function makeJobTracker(
             pool.id,
             flagsToSkip,
             batchSize,
+            attempt,
           );
           if (!jobs.length) {
             return jobs;
           }
-          // pg's timestamptz parser may have been configured to return text.
+          claimed = true;
           if (
             window.cutoff &&
-            conflictsWithRecovery(window, new Date(jobs[0].locked_at!))
+            conflictsWithRecovery(window, jobs[0].rawLockedAt)
           ) {
             // Cleanup may already have released these jobs. All locks from
             // this statement share one timestamp. Return any still ours.
@@ -180,17 +186,22 @@ export function makeJobTracker(
           }
           return jobs;
         } catch (e) {
-          // The claim may have committed even though we never saw its result.
-          const now = performance.now();
-          pending.push({
-            at: useNodeTime ? Date.now() : now,
-            due: now + delay,
-          });
-          scheduleRecovery();
-          // Let one fetch retry while the others wait for the connection.
-          if (!retryingFetch) {
-            retryingFetch = retry = defer();
+          const uncertain =
+            claimed || (attempt.submitted && mayHaveCommitted(e));
+          if (onRunOnceError) {
+            runOnceNeedsCleanup ||= uncertain;
+            onRunOnceError(e);
+            return [];
           }
+          if (uncertain) {
+            const now = performance.now();
+            pending.push({
+              at: useNodeTime ? Date.now() : now,
+              due: now + delay,
+            });
+            scheduleRecovery();
+          }
+          pause();
           throw e;
         }
       }

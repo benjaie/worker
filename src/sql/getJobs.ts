@@ -1,3 +1,5 @@
+import type { PoolClient } from "pg";
+
 import type {
   DbJob,
   EnhancedWithPgClient,
@@ -20,6 +22,22 @@ export function isPromise<T>(t: T | Promise<T>): t is Promise<T> {
 // deliberately doing something funky - no need for LRU.
 const queryCache: Record<string, string> = Object.create(null);
 
+// A pg read timeout rejects the query promise without cancelling the
+// statement. Keep the connection checked out until PostgreSQL has finished.
+async function waitForDrain(client: PoolClient) {
+  if ("readyForQuery" in client && client.readyForQuery === false) {
+    await new Promise<void>((resolve) => {
+      function done() {
+        client.removeListener("drain", done);
+        client.removeListener("end", done);
+        resolve();
+      }
+      client.once("drain", done);
+      client.once("end", done);
+    });
+  }
+}
+
 export async function batchGetJobs(
   compiledSharedOptions: CompiledSharedOptions,
   withPgClient: EnhancedWithPgClient,
@@ -27,7 +45,8 @@ export async function batchGetJobs(
   poolId: string,
   flagsToSkip: string[] | null,
   batchSize: number,
-): Promise<Job[]> {
+  attempt: { submitted: boolean; pause(): void },
+): Promise<(Job & { rawLockedAt: string })[]> {
   const {
     escapedWorkerSchema,
     workerSchema,
@@ -72,16 +91,26 @@ export async function batchGetJobs(
     values.push(new Date().toISOString());
   }
 
-  // JobTracker must see each failed attempt before we can retry the claim.
-  const { rows } = await withPgClient((client) =>
-    client.query<DbJob>({
+  const { rows } = await withPgClient(async (client) => {
+    const query = client.query<DbJob & { rawLockedAt: string }>({
       text,
       values,
       name,
-    }),
-  );
+    });
+    attempt.submitted = true;
+    try {
+      return await query;
+    } catch (error) {
+      if ((error as Error)?.message === "Query read timeout") {
+        attempt.pause();
+        await waitForDrain(client);
+      }
+      throw error;
+    }
+  });
   return rows.map((jobRow) =>
     Object.assign(jobRow, {
+      locked_at: new Date(jobRow.rawLockedAt),
       task_identifier:
         taskDetails.supportedTaskIdentifierByTaskId[jobRow.task_id],
     }),
@@ -100,8 +129,6 @@ function constructQuery(
     : "";
   // eslint-disable-next-line no-useless-assignment
   const now = useNodeTime ? `$${++i}::timestamptz` : "now()";
-  // A delayed reply must be able to match the exact lock via a JS Date.
-  const lockedAt = useNodeTime ? now : "now()::timestamptz(3)";
 
   /**
    * The 'named queue' strategy to use.
@@ -197,7 +224,7 @@ q as (
   update ${escapedWorkerSchema}._private_job_queues as job_queues
     set
       locked_by = $1::text,
-      locked_at = ${lockedAt}
+      locked_at = ${now}
     from j
     where job_queues.id = j.job_queue_id
 )`;
@@ -248,10 +275,12 @@ with ${batchSize > 1 ? "j_raw" : "j"} as (
     set
       attempts = jobs.attempts + 1,
       locked_by = $1::text,
-      locked_at = ${lockedAt}
+      locked_at = ${now}
     from j
     where jobs.id = j.id
-    returning *`;
+    returning *,
+      to_char(jobs.locked_at, 'YYYY-MM-DD"T"HH24:MI:SS.USTZH:TZM') as "rawLockedAt",
+      jobs.xmin::text as "claimXid"`;
   // TODO: breaking change; change this to more optimal:
   // `RETURNING id, job_queue_id, task_id, payload`,
 

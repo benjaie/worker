@@ -494,6 +494,10 @@ export interface DbJob {
   /** A count of the revision numbers */
   revision: number;
   locked_at: Date | null;
+  /** @internal Exact lock timestamp, including PostgreSQL's microseconds. */
+  rawLockedAt?: string;
+  /** @internal PostgreSQL transaction that acquired this job. */
+  claimXid?: string;
   locked_by: string | null;
   flags: { [flag: string]: true } | null;
   is_available: boolean;

@@ -558,7 +558,7 @@ export function tryParseJson<T = object>(
 }
 
 /** @see {@link https://www.postgresql.org/docs/current/mvcc-serialization-failure-handling.html} */
-export const RETRYABLE_ERROR_CODES: Record<
+const SAFE_RETRYABLE_ERROR_CODES: Record<
   string,
   Omit<RetryOptions, "maxAttempts" | "multiplier"> | undefined
 > = {
@@ -577,6 +577,12 @@ export const RETRYABLE_ERROR_CODES: Record<
   ECONNREFUSED: { minDelay: 3000, maxDelay: 120_000 }, // server not accepting connections (e.g. restarting)
   EHOSTUNREACH: { minDelay: 3000, maxDelay: 120_000 }, // no connection to the server
   ENETUNREACH: { minDelay: 3000, maxDelay: 120_000 }, // network unreachable
+};
+
+export const RETRYABLE_ERROR_CODES: typeof SAFE_RETRYABLE_ERROR_CODES = {
+  // @ts-ignore
+  __proto__: null,
+  ...SAFE_RETRYABLE_ERROR_CODES,
   // These, when received from `await pgClient.query`, almost certainly mean
   // the statement failed/was rolled back. When received from
   // `pgClient.on('error', ...)` we can't be so sure.
@@ -596,6 +602,25 @@ export const RETRYABLE_ERROR_CODES: Record<
   ECONNABORTED: { minDelay: 3000, maxDelay: 120_000 }, // connection aborted (e.g. on Windows)
   ECONNRESET: { minDelay: 3000, maxDelay: 120_000 }, // connection reset by the server
 };
+
+/** Whether a submitted statement could have committed despite a lost reply. */
+export function mayHaveCommitted(error: unknown) {
+  const { code, syscall } = coerceError(error);
+  if (syscall === "connect" || SAFE_RETRYABLE_ERROR_CODES[String(code)]) {
+    return false;
+  }
+  // PostgreSQL reports statement errors after aborting the statement, except
+  // when it explicitly reports that the outcome is unknown.
+  if (code === "40003" || code === "08007") {
+    return true;
+  }
+  return !(
+    error &&
+    typeof error === "object" &&
+    "severity" in error &&
+    error.severity === "ERROR"
+  );
+}
 
 const CONNECTION_LOST_RETRY_OPTIONS: Omit<
   RetryOptions,
