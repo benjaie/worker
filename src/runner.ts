@@ -9,12 +9,7 @@ import type {
   WorkerPluginContext,
 } from "./interfaces.ts";
 import type { CompiledOptions, Releasers } from "./lib.ts";
-import {
-  coerceError,
-  getUtilsAndReleasersFromOptions,
-  safeEmit,
-  sleep,
-} from "./lib.ts";
+import { getUtilsAndReleasersFromOptions, safeEmit, sleep } from "./lib.ts";
 import { _runTaskList, runTaskListInternal } from "./main.ts";
 
 export const runMigrations = async (options: RunnerOptions): Promise<void> => {
@@ -181,28 +176,22 @@ function buildRunner(input: {
       if (workerPool._active) {
         promises.push((async () => workerPool.gracefulShutdown())());
       }
-      return Promise.all(promises).then(
-        () => release(),
-        (error) => {
-          logger.error(
-            `Error occurred whilst attempting to release runner options: ${
-              coerceError(error).message
-            }`,
-            { error },
-          );
-        },
-      );
+      return Promise.allSettled(promises).then(async (results) => {
+        await release();
+        for (const result of results) {
+          if (result.status === "rejected") {
+            throw result.reason;
+          }
+        }
+      });
     } else {
       return Promise.reject(new Error("Runner is already stopped"));
     }
   };
 
-  const wp = workerPool.promise
-    .then(
-      () => (running ? stop("worker pool exited cleanly", true) : void 0),
-      (e) => (running ? stop(`worker pool exited with error: ${e}`) : void 0),
-    )
-    .catch(noop);
+  const wp = workerPool.promise.then(() =>
+    running ? stop("worker pool exited cleanly", true) : void 0,
+  );
   const cp = cron.promise
     .then(
       () => (running ? stop("cron exited cleanly", true) : void 0),
@@ -227,6 +216,9 @@ function buildRunner(input: {
       return Promise.reject(error);
     },
   );
+
+  // Callers may await stop() without also observing runner.promise.
+  promise.catch(noop);
 
   return {
     // It's fine - the user told us to exit

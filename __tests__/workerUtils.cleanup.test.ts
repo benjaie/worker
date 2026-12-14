@@ -50,14 +50,16 @@ test("cleanup with DELETE_PERMAFAILED_JOBS", () =>
     );
     expect(failedJobs.length).toEqual(permafailJobIds.length);
 
+    // Cancelled jobs can have more attempts than their configured limit.
+    await pgClient.query(
+      `update ${ESCAPED_GRAPHILE_WORKER_SCHEMA}._private_jobs set attempts = 32767 where id = $1`,
+      [regularJob1.id],
+    );
     await utils.cleanup({ tasks: ["DELETE_PERMAFAILED_JOBS"] });
     const { rows } = await pgClient.query<DbJob>(
       `select * from ${ESCAPED_GRAPHILE_WORKER_SCHEMA}._private_jobs order by id asc`,
     );
-    const jobIds = rows
-      .map((r) => r.id)
-      .filter((id) => !permafailJobIds.includes(id))
-      .sort(numerically);
+    const jobIds = rows.map((r) => r.id).sort(numerically);
     expect(jobIds).toEqual(remainingJobIds);
   }));
 

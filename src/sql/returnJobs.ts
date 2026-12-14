@@ -6,6 +6,7 @@ export async function returnJobs(
   withPgClient: WithPgClient,
   poolId: string,
   jobs: ReadonlyArray<DbJob>,
+  unknownBefore?: Date,
 ): Promise<void> {
   const {
     escapedWorkerSchema,
@@ -15,54 +16,57 @@ export async function returnJobs(
     },
   } = compiledSharedOptions;
 
-  const jobsWithQueues: DbJob[] = [];
-  const jobsWithoutQueues: DbJob[] = [];
-
-  for (const job of jobs) {
-    if (job.job_queue_id != null) {
-      jobsWithQueues.push(job);
-    } else {
-      jobsWithoutQueues.push(job);
-    }
+  // A previous attempt of the same job may still be awaiting a write reply.
+  // Match the claim, both when returning jobs and when excluding known ones.
+  const claims =
+    "unnest($2::bigint[], $3::timestamptz[]) as claim(id, locked_at)";
+  const match = "jobs.id = claim.id and jobs.locked_at = claim.locked_at";
+  const values: unknown[] = [
+    poolId,
+    jobs.map((job) => job.id),
+    jobs.map((job) => job.locked_at),
+  ];
+  if (unknownBefore) {
+    values.push(unknownBefore);
   }
-
-  if (jobsWithQueues.length > 0) {
-    await withPgClient((client) =>
-      client.query({
-        text: `\
-with j as (
+  const withQueues =
+    unknownBefore || jobs.some((job) => job.job_queue_id != null);
+  const update = `\
 update ${escapedWorkerSchema}._private_jobs as jobs
 set
-attempts = GREATEST(0, attempts - 1),
-locked_by = null,
-locked_at = null
-where id = ANY($2::bigint[])
-and locked_by = $1::text
-returning *
+  -- remove_job and add_jobs mark cancelled jobs with the maximum smallint.
+  attempts = case when attempts = 32767 then attempts else greatest(0, attempts - 1) end,
+  locked_by = null,
+  locked_at = null
+${unknownBefore ? "" : `from ${claims}`}
+where jobs.locked_by = $1::text
+and ${
+    unknownBefore
+      ? `jobs.locked_at <= $4::timestamptz
+and not exists (select from ${claims} where ${match})`
+      : match
+  }`;
+  const text = !withQueues
+    ? update
+    : `\
+with j as (
+${update}
+returning job_queue_id${unknownBefore ? "" : ", claim.locked_at"}
 )
-update ${escapedWorkerSchema}._private_job_queues as job_queues
+update ${escapedWorkerSchema}._private_job_queues as q
 set locked_by = null, locked_at = null
 from j
-where job_queues.id = j.job_queue_id and job_queues.locked_by = $1::text;`,
-        values: [poolId, jobsWithQueues.map((job) => job.id)],
-        name: !preparedStatements ? undefined : `return_job_q/${workerSchema}`,
-      }),
-    );
-  }
-  if (jobsWithoutQueues.length > 0) {
-    await withPgClient((client) =>
-      client.query({
-        text: `\
-update ${escapedWorkerSchema}._private_jobs as jobs
-set
-attempts = GREATEST(0, attempts - 1),
-locked_by = null,
-locked_at = null
-where id = ANY($2::bigint[])
-and locked_by = $1::text;`,
-        values: [poolId, jobsWithoutQueues.map((job) => job.id)],
-        name: !preparedStatements ? undefined : `return_job/${workerSchema}`,
-      }),
-    );
-  }
+where q.id = j.job_queue_id and q.locked_by = $1::text
+and q.locked_at ${unknownBefore ? "<= $4::timestamptz" : "= j.locked_at"}`;
+
+  await withPgClient((client) =>
+    client.query({
+      text,
+      values,
+      name:
+        preparedStatements && !unknownBefore
+          ? `return_job${withQueues ? "_q" : ""}/${workerSchema}`
+          : undefined,
+    }),
+  );
 }

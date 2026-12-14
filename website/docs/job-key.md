@@ -70,7 +70,7 @@ The full `job_key_mode` algorithm is roughly as follows:
   - stop and return the existing job.
 - Otherwise, if the existing job is locked:
   - it will have its `key` cleared
-  - it will have its attempts set to `max_attempts` to avoid it running again
+  - its `attempts` will be set to `32767` to prevent it from running again
   - a new job will be created with the new attributes.
 - Otherwise, if the existing job has previously failed:
   - it will have its `attempts` reset to 0 (as if it were newly scheduled)
@@ -152,7 +152,9 @@ a second job will be scheduled separately (unless
 prevented from running again, and will have the `job_key` removed from it.)
 
 Calling `remove_job` for a locked (i.e. running) job will not actually remove
-it, but will prevent it from running again on failure.
+it. It clears the job key and sets `attempts` to `32767`, the maximum value of a
+PostgreSQL `smallint`. This prevents a retry even if a worker returns the job
+without executing it.
 
 There's currently a race condition in adding jobs with a job key which means
 under very high contention of a specific key an `add_job` may fail and return

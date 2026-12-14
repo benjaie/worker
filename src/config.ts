@@ -63,6 +63,7 @@ export const makeWorkerPresetWorkerOptions = () =>
     logger: defaultLogger,
     minResetLockedInterval: 8 * MINUTE,
     maxResetLockedInterval: 10 * MINUTE,
+    getJobsRecoveryDelay: MINUTE,
     gracefulShutdownAbortTimeout: 5 * SECOND,
     useNodeTime: false,
   }) satisfies GraphileConfig.WorkerOptions;

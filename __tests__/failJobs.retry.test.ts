@@ -1,5 +1,6 @@
 import type { DbJob, WorkerPool } from "../src/interfaces.ts";
 import {
+  coerceError,
   getRetryOptionsForError,
   makeEnhancedWithPgClient,
   processSharedOptions,
@@ -13,6 +14,18 @@ import {
 } from "./helpers.ts";
 
 const options = {};
+
+test("a Windows socket error from another realm is retryable", () => {
+  const error = coerceError({
+    message: "write ECONNABORTED",
+    code: "ECONNABORTED",
+    syscall: "write",
+  });
+  expect(error.syscall).toBe("write");
+  expect(getRetryOptionsForError(error)).toEqual(
+    RETRYABLE_ERROR_CODES.ECONNRESET,
+  );
+});
 
 test.each([
   ["57P01", undefined, "terminating connection due to administrator command"],

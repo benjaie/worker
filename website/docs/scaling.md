@@ -51,7 +51,7 @@ should be ran by a human after inspecting the perma-failed jobs and figuring out
 _why_ they failed. The underlying cause should be rectified.
 
 ```sql
-delete from graphile_worker._private_jobs where attempts = max_attempts and locked_at is null;
+delete from graphile_worker._private_jobs where attempts >= max_attempts and locked_at is null;
 ```
 
 :::

@@ -36,7 +36,7 @@ export async function cleanup(
       await client.query(
         `\
 delete from ${escapedWorkerSchema}._private_jobs jobs
-where attempts = max_attempts
+where attempts >= max_attempts
 and locked_at is null;`,
       );
     }

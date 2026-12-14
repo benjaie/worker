@@ -72,7 +72,8 @@ export async function batchGetJobs(
     values.push(new Date().toISOString());
   }
 
-  const { rows } = await withPgClient.withRetries((client) =>
+  // JobTracker must see each failed attempt before we can retry the claim.
+  const { rows } = await withPgClient((client) =>
     client.query<DbJob>({
       text,
       values,
@@ -99,6 +100,8 @@ function constructQuery(
     : "";
   // eslint-disable-next-line no-useless-assignment
   const now = useNodeTime ? `$${++i}::timestamptz` : "now()";
+  // A delayed reply must be able to match the exact lock via a JS Date.
+  const lockedAt = useNodeTime ? now : "now()::timestamptz(3)";
 
   /**
    * The 'named queue' strategy to use.
@@ -194,7 +197,7 @@ q as (
   update ${escapedWorkerSchema}._private_job_queues as job_queues
     set
       locked_by = $1::text,
-      locked_at = ${now}
+      locked_at = ${lockedAt}
     from j
     where job_queues.id = j.job_queue_id
 )`;
@@ -245,7 +248,7 @@ with ${batchSize > 1 ? "j_raw" : "j"} as (
     set
       attempts = jobs.attempts + 1,
       locked_by = $1::text,
-      locked_at = ${now}
+      locked_at = ${lockedAt}
     from j
     where jobs.id = j.id
     returning *`;

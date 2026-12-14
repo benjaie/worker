@@ -234,6 +234,7 @@ export function processSharedOptions<
       worker: {
         minResetLockedInterval,
         maxResetLockedInterval,
+        getJobsRecoveryDelay,
         schema: workerSchema,
         logger,
         events = new EventEmitter(),
@@ -258,6 +259,15 @@ export function processSharedOptions<
     };
 
     compiled = middleware.run("init", { ctx }, () => {
+      if (
+        !Number.isInteger(getJobsRecoveryDelay) ||
+        getJobsRecoveryDelay < 1 ||
+        getJobsRecoveryDelay > 2_147_483_647
+      ) {
+        throw new Error(
+          `Invalid getJobsRecoveryDelay (${getJobsRecoveryDelay})`,
+        );
+      }
       if (
         !Number.isFinite(minResetLockedInterval) ||
         !Number.isFinite(maxResetLockedInterval) ||
@@ -583,6 +593,7 @@ export const RETRYABLE_ERROR_CODES: Record<
   // approach.
   EPIPE: { minDelay: 3000, maxDelay: 120_000 }, // broken pipe
   ETIMEDOUT: { minDelay: 3000, maxDelay: 120_000 }, // timeout
+  ECONNABORTED: { minDelay: 3000, maxDelay: 120_000 }, // connection aborted (e.g. on Windows)
   ECONNRESET: { minDelay: 3000, maxDelay: 120_000 }, // connection reset by the server
 };
 
@@ -647,11 +658,18 @@ export function makeEnhancedWithPgClient(
     return withPgClient;
   }
   const enhancedWithPgClient = withPgClient as EnhancedWithPgClient;
-  enhancedWithPgClient.withRetries = async (...args) => {
+  enhancedWithPgClient.withRetries = withRetries(withPgClient as WithPgClient);
+  return enhancedWithPgClient;
+}
+
+export function withRetries<TArgs extends unknown[], T>(
+  fn: (...args: TArgs) => Promise<T>,
+) {
+  return async (...args: TArgs) => {
     let lastError!: Error;
     for (let attempts = 0; attempts < MAX_RETRIES; attempts++) {
       try {
-        return await withPgClient(...args);
+        return await fn(...args);
       } catch (rawE) {
         const e = coerceError(rawE);
         const retryable = getRetryOptionsForError(e);
@@ -673,7 +691,6 @@ export function makeEnhancedWithPgClient(
     console.error(`Retried ${MAX_RETRIES} times, and still failed:`, lastError);
     throw lastError;
   };
-  return enhancedWithPgClient;
 }
 
 export const sleep = (ms: number) =>
@@ -689,7 +706,14 @@ export function coerceError(
       typeof err === "object" && err !== null && "message" in err
         ? String(err.message)
         : "An error occurred";
-    return new Error(message, { cause: err });
+    // Errors from another realm may fail instanceof but still be retryable.
+    const error = new Error(message, { cause: err });
+    return typeof err === "object" && err !== null
+      ? Object.assign(error, {
+          code: "code" in err ? err.code : undefined,
+          syscall: "syscall" in err ? err.syscall : undefined,
+        })
+      : error;
   }
 }
 

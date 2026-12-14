@@ -157,7 +157,7 @@ begin
   update "graphile_worker"._private_jobs as jobs
   set
     key = null,
-    attempts = jobs.max_attempts,
+    attempts = 32767,
     updated_at = now()
   from unnest(specs) spec
   where spec.job_key is not null
@@ -281,7 +281,7 @@ begin
   update "graphile_worker"._private_jobs as jobs
   set
     key = null,
-    attempts = jobs.max_attempts,
+    attempts = 32767,
     updated_at = now()
   where key = job_key
   returning * into v_job;
@@ -416,4 +416,5 @@ COPY graphile_worker.migrations (id, ts, breaking) FROM stdin;
 18	1970-01-01 00:00:00.000000+00	f
 19	1970-01-01 00:00:00.000000+00	t
 20	1970-01-01 00:00:00.000000+00	f
+21	1970-01-01 00:00:00.000000+00	f
 \.

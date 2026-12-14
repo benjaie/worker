@@ -4,15 +4,14 @@ import { MINUTE, SECOND } from "./cronConstants.ts";
 import type { Deferred } from "./deferred.ts";
 import defer from "./deferred.ts";
 import type {
-  EnhancedWithPgClient,
   GetJobFunction,
   Job,
   LocalQueueMode,
-  TaskList,
   WorkerPool,
   WorkerPoolOptions,
 } from "./interfaces.ts";
 import { LocalQueueModes } from "./interfaces.ts";
+import type { JobTracker } from "./jobTracker.ts";
 import type { CompiledSharedOptions, RetryOptions } from "./lib.ts";
 import {
   calculateDelay,
@@ -21,8 +20,6 @@ import {
   safeEmit,
   sleep,
 } from "./lib.ts";
-import { batchGetJobs } from "./sql/getJobs.ts";
-import { returnJobs } from "./sql/returnJobs.ts";
 
 const RETURN_JOBS_RETRY_OPTIONS: RetryOptions = {
   maxAttempts: 20,
@@ -235,8 +232,7 @@ export class LocalQueue {
   private refetchDelayAbortThreshold: number = Infinity;
 
   private readonly ctx: CompiledSharedOptions<WorkerPoolOptions>;
-  private readonly tasks: TaskList;
-  private readonly withPgClient: EnhancedWithPgClient;
+  private readonly tracker: JobTracker;
   public readonly workerPool: WorkerPool;
   /** How many jobs to fetch at once */
   private readonly getJobBatchSize: number;
@@ -249,16 +245,14 @@ export class LocalQueue {
 
   constructor(
     ctx: CompiledSharedOptions<WorkerPoolOptions>,
-    tasks: TaskList,
-    withPgClient: EnhancedWithPgClient,
+    tracker: JobTracker,
     workerPool: WorkerPool,
     getJobBatchSize: number,
     continuous: boolean,
     onMajorError: (e: unknown) => void,
   ) {
     this.ctx = ctx;
-    this.tasks = tasks;
-    this.withPgClient = withPgClient;
+    this.tracker = tracker;
     this.workerPool = workerPool;
     this.getJobBatchSize = getJobBatchSize;
     this.continuous = continuous;
@@ -517,12 +511,7 @@ export class LocalQueue {
             // Be sure to increment attempts to avoid infinite loop!
             ++attempts;
             return sleep(delay).then(() =>
-              returnJobs(
-                this.ctx,
-                this.withPgClient, // We'll handle the retries via onError
-                this.workerPool.id,
-                jobsToReturn,
-              ).then(noop, onError),
+              this.tracker.returnJobs(jobsToReturn).catch(onError),
             );
           }
         }
@@ -531,17 +520,7 @@ export class LocalQueue {
 
     // NOTE: the `this.background` call covers all of the re-attempts via
     // `onError` above, since `onError` returns the next promise each time.
-    this.background(
-      returnJobs(
-        this.ctx,
-        this.withPgClient, // We'll handle the retries via onError
-        this.workerPool.id,
-        jobsToReturn,
-      ).then(
-        noop, // No action necessary on success
-        onError,
-      ),
-    );
+    this.background(this.tracker.returnJobs(jobsToReturn).catch(onError));
   }
 
   private receivedJobs(jobs: Job[]) {
@@ -620,11 +599,7 @@ export class LocalQueue {
       this.refetchDelayCounter = 0;
 
       // The ONLY await in this function.
-      const jobs = await batchGetJobs(
-        this.ctx,
-        this.withPgClient,
-        this.tasks,
-        this.workerPool.id,
+      const jobs = await this.tracker.getJobs(
         null, // `flagsToSkip` is not set, see `LocalQueue.getJob`
         this.getJobBatchSize,
       );
@@ -801,14 +776,7 @@ export class LocalQueue {
     // Cannot batch if there's flags
     if (flagsToSkip !== null) {
       // PERF: we could actually batch for similar flags, I guess.
-      const jobsPromise = batchGetJobs(
-        this.ctx,
-        this.withPgClient,
-        this.tasks,
-        this.workerPool.id,
-        flagsToSkip,
-        1,
-      );
+      const jobsPromise = this.tracker.getJobs(flagsToSkip, 1);
       return jobsPromise.then((jobs) => jobs[0]);
     }
 
@@ -900,5 +868,3 @@ export class LocalQueue {
     }
   }
 }
-
-function noop() {}

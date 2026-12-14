@@ -23,6 +23,7 @@ import type {
   WorkerPool,
   WorkerPoolOptions,
 } from "./interfaces.ts";
+import { makeJobTracker } from "./jobTracker.ts";
 import type { CompiledSharedOptions, RetryOptions } from "./lib.ts";
 import {
   calculateDelay,
@@ -33,6 +34,7 @@ import {
   safeEmit,
   sleep,
   tryParseJson,
+  withRetries,
 } from "./lib.ts";
 import { LocalQueue } from "./localQueue.ts";
 import type { Logger } from "./logger.ts";
@@ -41,7 +43,6 @@ import SIGNALS from "./signals.ts";
 import { batchCompleteJobs } from "./sql/completeJobs.ts";
 import type { FailJobSpec } from "./sql/failJobs.ts";
 import { batchFailJobs, failJobs } from "./sql/failJobs.ts";
-import { batchGetJobs } from "./sql/getJobs.ts";
 import { resetLockedAt } from "./sql/resetLockedAt.ts";
 import { makeNewWorker } from "./worker.ts";
 
@@ -639,6 +640,7 @@ export function _runTaskList(
     if (!deactivatePromise) {
       assert.equal(workerPool._active, true);
       workerPool._active = false;
+      tracker.stop();
 
       deactivatePromise = (async () => {
         const errors: Error[] = [];
@@ -688,7 +690,6 @@ export function _runTaskList(
         ]);
       if (releaseCompleteJobResult.status === "rejected") {
         const error = coerceError(releaseCompleteJobResult.reason);
-        _finErrors.push(error);
         terminateErrors.push(error);
         // Log but continue regardless
         logger.error(
@@ -698,7 +699,6 @@ export function _runTaskList(
       }
       if (releaseFailJobResult.status === "rejected") {
         const error = coerceError(releaseFailJobResult.reason);
-        _finErrors.push(error);
         terminateErrors.push(error);
         // Log but continue regardless
         logger.error(
@@ -707,13 +707,19 @@ export function _runTaskList(
         );
       }
 
+      // No more fetches or queued writes. Run any pending cleanup now.
+      try {
+        await tracker.flush();
+      } catch (e) {
+        terminateErrors.push(coerceError(e));
+      }
+
       const idx = allWorkerPools.indexOf(workerPool);
       allWorkerPools.splice(idx, 1);
 
       try {
         await onTerminate?.();
       } catch (e) {
-        _finErrors.push(coerceError(e));
         terminateErrors.push(coerceError(e));
       }
 
@@ -1203,6 +1209,14 @@ export function _runTaskList(
     }
   });
 
+  const tracker = makeJobTracker(
+    ctx,
+    withPgClient,
+    tasks,
+    workerPool,
+    continuous,
+  );
+
   // Ensure that during a forced shutdown we get cleaned up too
   allWorkerPools.push(workerPool);
   safeEmit(ctx, "pool:create", { ctx, workerPool });
@@ -1221,8 +1235,7 @@ export function _runTaskList(
     localQueueSize >= 1
       ? new LocalQueue(
           compiledSharedOptions,
-          tasks,
-          withPgClient,
+          tracker,
           workerPool,
           localQueueSize,
           continuous,
@@ -1240,113 +1253,60 @@ export function _runTaskList(
       : null;
   const getJob: GetJobFunction = localQueue
     ? async (workerId, flagsToSkip) => {
+        while (workerPool._active && tracker.paused) {
+          await tracker.paused;
+        }
         if (!workerPool._active) {
           return undefined;
         }
         return localQueue.getJob(workerId, flagsToSkip);
       }
-    : async (_workerId, flagsToSkip) => {
-        if (!workerPool._active) {
-          return undefined;
-        }
-        const jobs = await batchGetJobs(
-          compiledSharedOptions,
-          withPgClient,
-          tasks,
-          workerPool.id,
-          flagsToSkip,
-          1,
-        );
-        return jobs[0];
-      };
+    : async (_workerId, flagsToSkip) =>
+        (await tracker.getJobs(flagsToSkip, 1))[0];
 
-  const { release: releaseCompleteJob, fn: completeJob }: Batcher<DbJob> =
-    completeJobBatchDelay >= 0
-      ? batch(
-          "completeJobs",
-          completeJobBatchDelay,
-          (jobs) =>
-            batchCompleteJobs(
-              compiledSharedOptions,
-              withPgClient, // batch handles retries and adds backpressure
-              workerPool,
-              jobs,
-            ),
-          (error, jobs) => {
-            safeEmit(ctx, "pool:fatalError", {
-              ctx,
-              error,
-              workerPool,
-              action: "completeJob",
-            });
-            logger.error(
-              `Failed to complete jobs '${jobs
-                .map((j) => j.id)
-                .join("', '")}':\n${String(error)}`,
-              { fatalError: error, jobs },
-            );
-            if (!workerPool._shuttingDown) {
-              // This is the reason for shutdown
-              _finErrors.push(coerceError(error));
-              workerPool.gracefulShutdown(
-                `Could not completeJobs; queue is in an inconsistent state; aborting.`,
-              );
-            }
-          },
-          BATCH_RETRY_OPTIONS,
-        )
-      : unbatched((job) =>
-          batchCompleteJobs(
-            compiledSharedOptions,
-            withPgClient.withRetries,
-            workerPool,
-            [job],
-          ),
-        );
+  const complete = (jobs: readonly DbJob[]) =>
+    tracker.release(
+      jobs,
+      batchCompleteJobs(ctx, withPgClient, workerPool, jobs),
+    );
+  const fail = (specs: readonly FailJobSpec[]) =>
+    tracker.release(
+      specs.map((spec) => spec.job),
+      batchFailJobs(ctx, withPgClient, workerPool, specs),
+    );
+  function onWriteError(
+    action: string,
+    error: unknown,
+    jobs: readonly DbJob[],
+  ) {
+    safeEmit(ctx, "pool:fatalError", { ctx, error, workerPool, action });
+    logger.error(
+      `Failed to ${action} for jobs ${jobs.map((job) => job.id).join(", ")}: ${error}`,
+      { fatalError: error, jobs },
+    );
+    if (!workerPool._shuttingDown) {
+      workerPool.gracefulShutdown(String(error));
+    }
+  }
 
-  const { release: releaseFailJob, fn: failJob }: Batcher<FailJobSpec> =
-    failJobBatchDelay >= 0
-      ? batch(
-          "failJobs",
-          failJobBatchDelay,
-          (specs) =>
-            batchFailJobs(
-              compiledSharedOptions,
-              withPgClient, // batch handles retries and adds backpressure
-              workerPool,
-              specs,
-            ),
-          (error, specs) => {
-            safeEmit(ctx, "pool:fatalError", {
-              ctx,
-              error,
-              workerPool,
-              action: "failJob",
-            });
-            logger.error(
-              `Failed to fail jobs '${specs
-                .map((spec) => spec.job.id)
-                .join("', '")}':\n${String(error)}`,
-              { fatalError: error, specs },
-            );
-            if (!workerPool._shuttingDown) {
-              // This is the reason for shutdown
-              _finErrors.push(coerceError(error));
-              workerPool.gracefulShutdown(
-                `Could not failJobs; queue is in an inconsistent state; aborting.`,
-              );
-            }
-          },
-          BATCH_RETRY_OPTIONS,
-        )
-      : unbatched((spec) =>
-          batchFailJobs(
-            compiledSharedOptions,
-            withPgClient.withRetries,
-            workerPool,
-            [spec],
-          ),
-        );
+  const { release: releaseCompleteJob, fn: completeJob } = batch(
+    "completeJobs",
+    completeJobBatchDelay,
+    complete,
+    (error, jobs) => onWriteError("completeJob", error, jobs),
+  );
+
+  const { release: releaseFailJob, fn: failJob } = batch(
+    "failJobs",
+    failJobBatchDelay,
+    fail,
+    (error, specs) =>
+      onWriteError(
+        "failJob",
+        error,
+        specs.map((spec) => spec.job),
+      ),
+  );
 
   const createNewWorkerInPool = () => {
     const worker = makeNewWorker(workerShared, {
@@ -1466,33 +1426,7 @@ export const runTaskListOnce = (
   return pool;
 };
 
-/**
- * Runs `callback` for each spec straight away (no batching), but tracks in
- * flight promises so that `release()` can wait for them (since workers don't
- * await `completeJob`/`failJob`).
- */
-function unbatched<TSpec>(
-  callback: (spec: TSpec) => Promise<void>,
-): Batcher<TSpec> {
-  const pending = new Set<Promise<void>>();
-  return {
-    async release() {
-      while (pending.size > 0) {
-        await Promise.allSettled(pending);
-      }
-    },
-    fn(spec) {
-      const promise = callback(spec);
-      pending.add(promise);
-      void promise.finally(() => pending.delete(promise));
-      return promise;
-    },
-  };
-}
-
-/**
- * On error we'll retry according to retryOptions.
- */
+/** A negative delay writes immediately, with the usual database retry policy. */
 function batch<TSpec, TResult>(
   opName: string,
   delay: number,
@@ -1501,8 +1435,9 @@ function batch<TSpec, TResult>(
     error: unknown,
     specs: ReadonlyArray<TSpec>,
   ) => void | Promise<void>,
-  retryOptions?: RetryOptions,
 ): Batcher<TSpec> {
+  const retryOptions = delay >= 0 ? BATCH_RETRY_OPTIONS : undefined;
+  const errors: Error[] = [];
   let pending = 0;
   let releasing = false;
   let released = false;
@@ -1576,7 +1511,17 @@ function batch<TSpec, TResult>(
           new Error(`Failed after ${retryOptions.maxAttempts} attempts`)
         );
       }
-    : rawCallback;
+    : withRetries(rawCallback);
+
+  // Workers don't await writes. Keep any terminal failures for release().
+  function write(specs: TSpec[]) {
+    callback(specs).then(decrementPending, (error) => {
+      errors.push(coerceError(error));
+      errorHandler(error, specs);
+      decrementPending();
+      allgood();
+    });
+  }
 
   let currentBatch: TSpec[] | null = null;
   function handleSpec(spec: TSpec) {
@@ -1589,16 +1534,16 @@ function batch<TSpec, TResult>(
       currentBatch.push(spec);
     } else {
       const specs = [spec];
-      currentBatch = specs;
       incrementPending();
-      setTimeout(() => {
-        currentBatch = null;
-        callback(specs).then(decrementPending, (error) => {
-          decrementPending();
-          errorHandler(error, specs);
-          allgood();
-        });
-      }, delay);
+      if (delay < 0) {
+        write(specs);
+      } else {
+        currentBatch = specs;
+        setTimeout(() => {
+          currentBatch = null;
+          write(specs);
+        }, delay);
+      }
     }
     return;
   }
@@ -1613,6 +1558,12 @@ function batch<TSpec, TResult>(
         promise.resolve();
       }
       await promise;
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+      if (errors.length) {
+        throw new AggregateError(errors, `Failed to ${opName}`);
+      }
     },
     fn(spec) {
       if (backpressure !== null) {
