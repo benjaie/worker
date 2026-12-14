@@ -107,7 +107,7 @@ describe("lost getJobs replies", () => {
 
   test("refund genuine final attempts but leave removed and replaced jobs cancelled", () =>
     withPgPool(async (pgPool) => {
-      const { pool, replies } = await setup(pgPool);
+      const { pool, replies } = await setup(pgPool, { useNodeTime: true });
       await pgPool.query(`
         update ${schema}._private_jobs set key = 'k' || priority where priority <> 3;
         update ${schema}._private_jobs set max_attempts = 1 where priority in (2, 3);
@@ -118,6 +118,7 @@ describe("lost getJobs replies", () => {
         select ${schema}.remove_job('k1');
         select ${schema}.add_job('job1', job_key := 'k2');
       `);
+      jest.advanceTimersByTime(60_000);
       await pool.flush();
       const jobs = await getJobs(pgPool);
       expect(jobs.map((j) => j.attempts)).toEqual([32767, 32767, 0, 0, 0, 0]);
@@ -206,6 +207,7 @@ describe("lost getJobs replies", () => {
       const writing = pool.release([job], reply);
       jest.advanceTimersByTime(10_000);
       await loseFetch();
+      jest.advanceTimersByTime(60_000);
       await pool.flush();
       reply.resolve();
       await writing;
@@ -234,7 +236,9 @@ describe("lost getJobs replies", () => {
       const returning = pool.returnJobs(first);
       await committed;
       await loseFetch();
+      jest.advanceTimersByTime(60_000);
       await pool.flush();
+      jest.setSystemTime(first[0].locked_at!);
       reply.resolve();
       await returning;
       const [next] = await pool.getJobs(null, 1);
@@ -255,6 +259,9 @@ describe("lost getJobs replies", () => {
         getJobsRecoveryDelay: 200,
       });
       await loseFetch();
+      // PostgreSQL's clock also needs to advance by the recovery delay.
+      await pgPool.query("select pg_sleep(0.2)");
+      jest.advanceTimersByTime(200);
       await pool.flush();
       expect((await getJobs(pgPool))[0]).toMatchObject({
         attempts: 0,
@@ -287,6 +294,7 @@ describe("lost getJobs replies", () => {
           { priority: 2, locked_at: lockedAt },
         ]);
         pool.stop();
+        jest.advanceTimersByTime(10_000 - reply);
         await pool.flush();
         expect((await getJobs(pgPool))[1].locked_at).toEqual(lockedAt);
       }),
@@ -307,7 +315,10 @@ describe("lost getJobs replies", () => {
       jest.advanceTimersByTime(5_000);
       replies.push(async () => {
         // Both claims have exactly the same timestamp, even at microsecond precision.
+        const lockedAt = Date.now();
+        jest.advanceTimersByTime(55_000);
         await pool.flush();
+        jest.setSystemTime(lockedAt);
         const reclaimed = await pool.getJobs(null, 2);
         expect(reclaimed).toHaveLength(2);
         expect(reclaimed[0].locked_at).toBeInstanceOf(Date);
@@ -332,11 +343,14 @@ describe("lost getJobs replies", () => {
         await pool.flush();
         await loseFetch();
         replies.push(loseReply);
-        await expect(pool.flush()).rejects.toThrow("lost reply");
+        const cleanup = pool.flush();
+        jest.advanceTimersByTime(60_000);
+        await expect(cleanup).rejects.toThrow("lost reply");
       });
       // The original claim was for job 2. Both jobs were released.
       expect(await pool.getJobs(null, 1)).toMatchObject([{ priority: 1 }]);
       pool.stop();
+      jest.advanceTimersByTime(60_000);
       await pool.flush();
     }));
 
@@ -370,20 +384,38 @@ describe("lost getJobs replies", () => {
     }));
 
   test.each([false, true])(
-    "runOnce rejects and releases a lost claim (local queue %s)",
+    "runOnce reports the failed fetch and observes the recovery delay (local queue %s)",
     (local) =>
       withPgPool(async (pgPool) => {
         const { ctx, withPgClient, replies } = await setup(pgPool, {
           localQueue: local ? { size: 2 } : undefined,
         });
         const job1 = jest.fn(() => {});
+        const failure = Object.assign(new Error("lost reply"), {
+          code: "ECONNRESET",
+        });
+        const failed = defer<unknown>();
+        const empty = jest.fn();
+        const complete = jest.fn();
+        ctx.events.once("worker:getJob:error", ({ error }) =>
+          failed.resolve(error),
+        );
+        ctx.events.on("worker:getJob:empty", empty);
+        ctx.events.on("localQueue:getJobs:complete", complete);
         replies.push(() => {
-          throw Object.assign(new Error("lost reply"), { code: "ECONNRESET" });
+          throw failure;
         });
         const pool = _runTaskList(ctx, { job1 }, withPgClient, {
           continuous: false,
         });
-        await expect(pool.promise).rejects.toThrow("lost reply");
+        const rejected = expect(pool.promise).rejects.toBe(failure);
+        expect(await failed).toBe(failure);
+        jest.advanceTimersByTime(59_999);
+        expect((await getJobs(pgPool))[0].locked_by).toBe(pool.id);
+        jest.advanceTimersByTime(1);
+        await rejected;
+        expect(empty).not.toHaveBeenCalled();
+        expect(complete).not.toHaveBeenCalled();
         expect(job1).not.toHaveBeenCalled();
         expect(
           (await getJobs(pgPool)).every((j) => !j.locked_by && !j.attempts),
@@ -393,6 +425,25 @@ describe("lost getJobs replies", () => {
         );
       }),
   );
+
+  test("a failed runOnce cleanup never replaces the fetch error or retries", () =>
+    withPgPool(async (pgPool) => {
+      const { ctx, withPgClient, tasks, replies } = await setup(pgPool);
+      replies.push(loseReply);
+      let calls = 0;
+      const client = makeEnhancedWithPgClient(async (cb) => {
+        if (++calls > 1) {
+          throw Object.assign(new Error("offline"), { code: "ECONNREFUSED" });
+        }
+        return withPgClient(cb);
+      });
+      const pool = _runTaskList(ctx, tasks, client, { continuous: false });
+      const rejected = expect(pool.promise).rejects.toThrow("lost reply");
+      await sleepUntil(() => pool._shuttingDown);
+      jest.advanceTimersByTime(60_000);
+      await rejected;
+      expect(calls).toBe(2);
+    }));
 
   test.each([false, true])(
     "runOnce records an active task's result before releasing lost claims (failure %s)",
@@ -425,6 +476,7 @@ describe("lost getJobs replies", () => {
         const rejected = expect(pool.promise).rejects.toThrow("lost reply");
         await sleepUntil(() => pool._shuttingDown);
         const locked = await getJobs(pgPool);
+        jest.advanceTimersByTime(60_000);
         finish.resolve();
         await rejected;
         expect(locked.filter((j) => j.locked_by === pool.id)).toHaveLength(2);
@@ -480,15 +532,21 @@ describe("lost getJobs replies", () => {
       }),
   );
 
-  test("shutdown flushes a pending release after the pool stops fetching", () =>
+  test("continuous shutdown waits out the remaining recovery delay", () =>
     withPgPool(async (pgPool) => {
-      const { ctx, withPgClient, tasks, replies } = await setup(pgPool);
+      const { ctx, withPgClient, tasks, replies } = await setup(pgPool, {
+        useNodeTime: true,
+      });
       const failed = defer();
       ctx.events.once("worker:getJob:error", () => failed.resolve());
       replies.push(loseReply);
       const pool = _runTaskList(ctx, tasks, withPgClient, { continuous: true });
       await failed;
-      await pool.gracefulShutdown();
+      const stopped = pool.gracefulShutdown();
+      jest.advanceTimersByTime(59_999);
+      expect((await getJobs(pgPool))[0].locked_by).toBe(pool.id);
+      jest.advanceTimersByTime(1);
+      await stopped;
       expect((await getJobs(pgPool))[0]).toMatchObject({
         locked_by: null,
         attempts: 0,
@@ -666,9 +724,13 @@ test.each(["completeJob", "failJob"])(
     }),
 );
 
-test.each([false, true])(
-  "runOnce waits for a timed-out statement to commit (local queue %s)",
-  (local) =>
+test.each([
+  { local: false, disconnect: false },
+  { local: true, disconnect: false },
+  { local: false, disconnect: true },
+])(
+  "runOnce recovers a late commit (local queue $local, disconnect $disconnect)",
+  ({ local, disconnect }) =>
     withPgPool(async (admin) => {
       await reset(admin, {});
       await admin.query(`
@@ -681,17 +743,44 @@ test.each([false, true])(
     `);
       const pgPool = new pg.Pool({
         connectionString: databaseDetails!.TEST_CONNECTION_STRING,
-        query_timeout: 75,
+        max: 1,
+        query_timeout: disconnect ? 0 : 75,
       });
+      const clients: pg.PoolClient[] = [];
+      pgPool.on("connect", (client) => clients.push(client));
       const job1 = jest.fn(() => {});
       try {
-        await expect(
+        const rejected = expect(
           runOnce({
             pgPool,
             taskList: { job1 },
-            preset: { worker: { localQueue: local ? { size: 2 } : undefined } },
+            preset: {
+              worker: {
+                getJobsRecoveryDelay: 650,
+                localQueue: local ? { size: 2 } : undefined,
+              },
+            },
           }),
-        ).rejects.toThrow("Query read timeout");
+        ).rejects.toThrow(
+          disconnect ? "Connection terminated" : "Query read timeout",
+        );
+        if (disconnect) {
+          // Drop the socket while PostgreSQL is in the trigger, before commit.
+          for (let i = 0; i < 100; i++) {
+            const { rowCount } = await admin.query(`
+              select 1 from pg_stat_activity
+              where datname = current_database() and wait_event = 'PgSleep'
+            `);
+            if (rowCount) {
+              // @ts-expect-error pg's underlying socket isn't in @types/pg.
+              clients[0].connection.stream.destroy();
+              break;
+            }
+            await sleep(10);
+          }
+        }
+        await rejected;
+        expect(clients).toHaveLength(2);
         expect(job1).not.toHaveBeenCalled();
         // Wait for any still-running UPDATE before checking the final state.
         await admin.query(`select id from ${schema}._private_jobs for update`);

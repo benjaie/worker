@@ -1,5 +1,3 @@
-import type { PoolClient } from "pg";
-
 import type {
   DbJob,
   EnhancedWithPgClient,
@@ -22,22 +20,6 @@ export function isPromise<T>(t: T | Promise<T>): t is Promise<T> {
 // deliberately doing something funky - no need for LRU.
 const queryCache: Record<string, string> = Object.create(null);
 
-// A pg read timeout rejects the query promise without cancelling the
-// statement. Keep the connection checked out until PostgreSQL has finished.
-async function waitForDrain(client: PoolClient) {
-  if ("readyForQuery" in client && client.readyForQuery === false) {
-    await new Promise<void>((resolve) => {
-      function done() {
-        client.removeListener("drain", done);
-        client.removeListener("end", done);
-        resolve();
-      }
-      client.once("drain", done);
-      client.once("end", done);
-    });
-  }
-}
-
 export async function batchGetJobs(
   compiledSharedOptions: CompiledSharedOptions,
   withPgClient: EnhancedWithPgClient,
@@ -45,7 +27,7 @@ export async function batchGetJobs(
   poolId: string,
   flagsToSkip: string[] | null,
   batchSize: number,
-  attempt: { submitted: boolean; pause(): void },
+  attempt: { submitted: boolean },
 ): Promise<(Job & { rawLockedAt: string })[]> {
   const {
     escapedWorkerSchema,
@@ -91,22 +73,14 @@ export async function batchGetJobs(
     values.push(new Date().toISOString());
   }
 
-  const { rows } = await withPgClient(async (client) => {
+  const { rows } = await withPgClient((client) => {
     const query = client.query<DbJob & { rawLockedAt: string }>({
       text,
       values,
       name,
     });
     attempt.submitted = true;
-    try {
-      return await query;
-    } catch (error) {
-      if ((error as Error)?.message === "Query read timeout") {
-        attempt.pause();
-        await waitForDrain(client);
-      }
-      throw error;
-    }
+    return query;
   });
   return rows.map((jobRow) =>
     Object.assign(jobRow, {

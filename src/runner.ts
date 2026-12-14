@@ -70,10 +70,21 @@ export const runOnceInternal = async (
       continuous: false,
     });
 
-    return await workerPool.promise;
-  } finally {
-    await release();
+    await workerPool.promise;
+  } catch (error) {
+    try {
+      await release();
+    } catch (releaseError) {
+      compiledOptions.logger.error(
+        `Failed to release resources: ${releaseError}`,
+        {
+          error: releaseError,
+        },
+      );
+    }
+    throw error;
   }
+  await release();
 };
 
 export const run = async (

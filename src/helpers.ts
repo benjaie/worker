@@ -276,10 +276,15 @@ export function makeWithPgClientFromPool(pgPool: Pool) {
     callback: (pgClient: PoolClient) => Promise<T>,
   ) {
     const client = await pgPool.connect();
+    let discard = false;
     try {
       return await callback(client);
+    } catch (error) {
+      // A pg read timeout can leave the query running on this connection.
+      discard = (error as Error)?.message === "Query read timeout";
+      throw error;
     } finally {
-      await client.release();
+      await client.release(discard);
     }
   };
 }

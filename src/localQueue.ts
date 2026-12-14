@@ -624,6 +624,12 @@ export class LocalQueue {
       // being in that mode guarantees the workerQueue is empty.
       this.receivedJobs(jobs);
     } catch (e) {
+      if (!this.continuous) {
+        if (!this.workerPool._shuttingDown) {
+          this.onMajorError(e);
+        }
+        return;
+      }
       // Error happened; rely on poll interval.
       this.ctx.logger.error(
         `Error occurred fetching jobs; will try again on next poll interval. Error: ${e}`,
@@ -798,14 +804,14 @@ export class LocalQueue {
     }
   };
 
-  public release() {
+  public release(error?: Error) {
     if (this.mode !== "RELEASED") {
-      this.setModeReleased();
+      this.setModeReleased(error);
     }
     return this._finPromise;
   }
 
-  private setModeReleased() {
+  private setModeReleased(error?: Error) {
     const oldMode = this.mode;
     assert.notEqual(oldMode, RELEASED, "LocalQueue must only be released once");
     this.setMode(RELEASED);
@@ -820,7 +826,13 @@ export class LocalQueue {
       case POLLING: {
         // Release pending workers
         const futureJobs = this.workerQueue.splice(0, this.workerQueue.length);
-        futureJobs.forEach((futureJob) => futureJob.resolve(undefined));
+        for (const futureJob of futureJobs) {
+          if (error) {
+            futureJob.reject(error);
+          } else {
+            futureJob.resolve(undefined);
+          }
+        }
 
         // Release next fetch call
         if (this.fetchTimer != null) {

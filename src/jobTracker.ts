@@ -9,7 +9,7 @@ import type {
   WorkerPool,
 } from "./interfaces.ts";
 import type { CompiledSharedOptions } from "./lib.ts";
-import { mayHaveCommitted, withRetries } from "./lib.ts";
+import { mayHaveCommitted, sleep, withRetries } from "./lib.ts";
 import { batchGetJobs } from "./sql/getJobs.ts";
 import { returnJobs } from "./sql/returnJobs.ts";
 
@@ -53,12 +53,20 @@ export function makeJobTracker(
 
   type Failure = { at: number; due: number };
   const pending: Failure[] = [];
-  let runOnceNeedsCleanup = false;
   let timer: NodeJS.Timeout | undefined;
   let recovering: Promise<void> | null = null;
   let currentWindow: FetchWindow = {};
 
-  async function recover({ at }: Failure) {
+  async function recover({ at, due }: Failure) {
+    // Shutdown can start before the disconnected backend has committed.
+    // Time spent draining tasks and writes counts towards the delay.
+    const remaining = Math.ceil(due - performance.now());
+    if (remaining > 0) {
+      await sleep(remaining);
+    }
+    if (onRunOnceError) {
+      return returnJobs(ctx, withPgClient, pool.id, "all");
+    }
     // Sample the database clock after reconnecting. Subtract the elapsed
     // time since the failure, including any wait for a connection.
     const failedAt = useNodeTime
@@ -83,7 +91,13 @@ export function makeJobTracker(
   }
 
   function scheduleRecovery() {
-    if (!pool._active || !pending.length || timer || recovering) {
+    if (
+      onRunOnceError ||
+      !pool._active ||
+      !pending.length ||
+      timer ||
+      recovering
+    ) {
       return;
     }
     const wait = Math.max(1, Math.ceil(pending[0].due - performance.now()));
@@ -106,7 +120,7 @@ export function makeJobTracker(
     recovering = recover(failure)
       .catch((error) => {
         // Any later cleanup also covers the failed one.
-        if (!pending.length) {
+        if (pool._active && !pending.length) {
           pending.push({ at: failure.at, due: performance.now() + delay });
         }
         throw error;
@@ -119,10 +133,6 @@ export function makeJobTracker(
   }
 
   async function flush() {
-    if (runOnceNeedsCleanup) {
-      await returnJobs(ctx, withPgClient, pool.id, "all");
-      runOnceNeedsCleanup = false;
-    }
     while (recovering || pending.length) {
       await (recovering ?? startRecovery(true));
     }
@@ -132,19 +142,13 @@ export function makeJobTracker(
     let retry: Deferred | null = null;
     const paused = () =>
       awaitingWrites ?? (retryingFetch !== retry ? retryingFetch : null);
-    // Stop other fetches while we wait for a timed-out query or a retry.
-    function pause() {
-      if (!retryingFetch) {
-        retryingFetch = retry = defer();
-      }
-    }
-    const fetch = withRetries(async (): Promise<Job[]> => {
+    const fetch = async (): Promise<Job[]> => {
       while (pool._active) {
         if (paused()) {
           await paused();
           continue;
         }
-        const attempt = { submitted: false, pause };
+        const attempt = { submitted: false };
         let claimed = false;
         const window = currentWindow;
         try {
@@ -186,14 +190,7 @@ export function makeJobTracker(
           }
           return jobs;
         } catch (e) {
-          const uncertain =
-            claimed || (attempt.submitted && mayHaveCommitted(e));
-          if (onRunOnceError) {
-            runOnceNeedsCleanup ||= uncertain;
-            onRunOnceError(e);
-            return [];
-          }
-          if (uncertain) {
+          if (claimed || (attempt.submitted && mayHaveCommitted(e))) {
             const now = performance.now();
             pending.push({
               at: useNodeTime ? Date.now() : now,
@@ -201,13 +198,18 @@ export function makeJobTracker(
             });
             scheduleRecovery();
           }
-          pause();
+          if (onRunOnceError) {
+            onRunOnceError(e);
+          } else if (!retryingFetch) {
+            // Let one fetch retry while the others wait for the connection.
+            retryingFetch = retry = defer();
+          }
           throw e;
         }
       }
       return [];
-    });
-    return fetch().finally(() => {
+    };
+    return (onRunOnceError ? fetch() : withRetries(fetch)()).finally(() => {
       if (retry) {
         retryingFetch = null;
         retry.resolve();

@@ -645,7 +645,7 @@ export function _runTaskList(
       deactivatePromise = (async () => {
         const errors: Error[] = [];
         try {
-          await localQueue?.release();
+          await localQueue?.release(continuous ? undefined : _finErrors[0]);
         } catch (rawE) {
           const e = coerceError(rawE);
           errors.push(e);
@@ -707,10 +707,11 @@ export function _runTaskList(
         );
       }
 
-      // No more fetches or queued writes. Run any pending cleanup now.
+      // No more fetches or queued writes. Finish any pending recovery.
       try {
         await tracker.flush();
       } catch (e) {
+        logger.error(`Failed to recover lost jobs: ${e}`, { error: e });
         terminateErrors.push(coerceError(e));
       }
 
@@ -768,17 +769,19 @@ export function _runTaskList(
     if (e != null) {
       _finErrors.push(coerceError(e));
     }
-    if (_finErrors.length === 1) {
+    // In runOnce the first failure explains why we stopped. A subsequent
+    // failure during best-effort cleanup must not mask it.
+    if (_finErrors.length === 0) {
+      _finPromise.resolve();
+    } else if (!continuous || _finErrors.length === 1) {
       _finPromise.reject(_finErrors[0]);
-    } else if (_finErrors.length > 1) {
+    } else {
       _finPromise.reject(
         new AggregateError(
           _finErrors,
           `Worker pool '${workerPool.id}' failed to shut down cleanly`,
         ),
       );
-    } else {
-      _finPromise.resolve();
     }
 
     if (unregisterSignalHandlers) {
@@ -1209,19 +1212,20 @@ export function _runTaskList(
     }
   });
 
+  function stopOnError(error: unknown) {
+    if (!continuous && !_finErrors.length) {
+      _finErrors.push(coerceError(error));
+    }
+    if (!workerPool._shuttingDown) {
+      workerPool.gracefulShutdown(String(error));
+    }
+  }
   const tracker = makeJobTracker(
     ctx,
     withPgClient,
     tasks,
     workerPool,
-    continuous
-      ? undefined
-      : (error) => {
-          _finErrors.push(coerceError(error));
-          if (!workerPool._shuttingDown) {
-            workerPool.gracefulShutdown(String(error));
-          }
-        },
+    continuous ? undefined : stopOnError,
   );
 
   // Ensure that during a forced shutdown we get cleaned up too
@@ -1247,13 +1251,8 @@ export function _runTaskList(
           localQueueSize,
           continuous,
           function onMajorError(e) {
-            if (_shuttingDownForcefully) {
-              // Already shutting down, ignore
-            } else if (_shuttingDownGracefully) {
-              // workerPool.forcefulShutdown(String(e));
-              // Already shutting down, ignore
-            } else {
-              workerPool.gracefulShutdown(String(e));
+            if (!_shuttingDownForcefully && !_shuttingDownGracefully) {
+              stopOnError(e);
             }
           },
         )
@@ -1291,9 +1290,7 @@ export function _runTaskList(
       `Failed to ${action} for jobs ${jobs.map((job) => job.id).join(", ")}: ${error}`,
       { fatalError: error, jobs },
     );
-    if (!workerPool._shuttingDown) {
-      workerPool.gracefulShutdown(String(error));
-    }
+    stopOnError(error);
   }
 
   const { release: releaseCompleteJob, fn: completeJob } = batch(
@@ -1383,9 +1380,14 @@ export function _runTaskList(
         remove();
       },
       (error) => {
+        if (!continuous) {
+          stopOnError(error);
+        }
         remove();
-        console.trace(error);
-        logger.error(`Worker exited with error: ${error}`, { error });
+        if (continuous) {
+          console.trace(error);
+          logger.error(`Worker exited with error: ${error}`, { error });
+        }
       },
     );
     return worker;

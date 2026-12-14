@@ -30,8 +30,10 @@ Equivalent to running the CLI with the `--once` flag. The function will run
 until there are no runnable jobs left, and then resolve.
 
 If fetching jobs fails, `runOnce` stops fetching, waits for active tasks to
-finish and records their results. It releases any remaining job and named queue
-locks held by this pool before rejecting with the fetch error.
+finish and records their results. If PostgreSQL might still commit a claim,
+`runOnce` waits until `worker.getJobsRecoveryDelay` has elapsed since the
+failure, then makes one attempt to release the pool's remaining job and named
+queue locks. It rejects with the original error even if cleanup also fails.
 
 ## `runMigrations()`
 
